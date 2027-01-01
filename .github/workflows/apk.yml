@@ -1,0 +1,470 @@
+name: APK
+on: workflow_dispatch
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Make project
+        run: |
+          set -e
+          R="$GITHUB_REPOSITORY"; O="${R%%/*}"; N="${R#*/}"
+          case "$N" in *.github.io) URL="https://$N/";; *) URL="https://$O.github.io/$N/";; esac
+          P=android/app/src/main; J=$P/java/app/trip/live; mkdir -p $J
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > android/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'app.trip.live'
+            compileSdk 34
+            defaultConfig { applicationId 'app.trip.live'; minSdk 26; targetSdk 34; versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger() + 10); versionName(((System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger() + 10).toString()) }
+            signingConfigs { fixed { storeFile file('key.p12'); storeType 'pkcs12'; storePassword System.getenv('KEY_PASS'); keyAlias 'triplive'; keyPassword System.getenv('KEY_PASS') } }
+            buildTypes { debug { signingConfig signingConfigs.fixed } }
+          }
+          EOF
+          cat > $P/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+            <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+            <application android:icon="@drawable/icon" android:label="TripTrack" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".LiveService" android:foregroundServiceType="location" android:exported="false"/>
+              <service android:name=".WatchService" android:foregroundServiceType="location" android:exported="false"/>
+              <receiver android:name=".Sched" android:exported="false">
+                <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/><action android:name="android.intent.action.MY_PACKAGE_REPLACED"/></intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+          cat > $J/MainActivity.java <<'EOF'
+          package app.trip.live;
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.webkit.*;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+            static final String URL = "__URL__";
+            WebView web; ValueCallback<Uri[]> pick;
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              web = new WebView(this);
+              web.setFitsSystemWindows(true);
+              setContentView(web);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.addJavascriptInterface(this, "AndroidLive");
+              web.setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                  if (r.getUrl().toString().startsWith(URL)) return false;
+                  try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); } catch (Exception e) {}
+                  return true;
+                }
+              });
+              web.setWebChromeClient(new WebChromeClient() {
+                @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                  if (pick != null) pick.onReceiveValue(null);
+                  pick = cb;
+                  try { startActivityForResult(p.createIntent(), 1); } catch (Exception e) { pick = null; return false; }
+                  return true;
+                }
+              });
+              web.loadUrl(URL);
+              WatchService.resume(this);
+            }
+            @Override protected void onActivityResult(int q, int r, Intent d) {
+              if (q == 1 && pick != null) { pick.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(r, d)); pick = null; }
+            }
+            @Override public void onBackPressed() { if (web.canGoBack()) web.goBack(); else super.onBackPressed(); }
+
+            @JavascriptInterface public boolean start(String db, String train, String name) {
+              if (checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") != 0) {
+                requestPermissions(new String[]{"android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION", "android.permission.POST_NOTIFICATIONS"}, 2);
+                runOnUiThread(() -> Toast.makeText(this, "অনুমতি দিয়ে আবার 'ট্রিপ শুরু' চাপুন", Toast.LENGTH_LONG).show());
+                return false;
+              }
+              startForegroundService(new Intent(this, LiveService.class).putExtra("db", db).putExtra("train", train).putExtra("name", name));
+              return true;
+            }
+            @JavascriptInterface public void stop() { Sched.skipCurrent(this); stopService(new Intent(this, LiveService.class)); }
+            @JavascriptInterface public boolean schedule(String db, String name, String windows) {
+              if (checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") != 0) {
+                requestPermissions(new String[]{"android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION", "android.permission.POST_NOTIFICATIONS"}, 2);
+                return false;
+              }
+              if (Build.VERSION.SDK_INT >= 29 && checkSelfPermission("android.permission.ACCESS_BACKGROUND_LOCATION") != 0) {
+                runOnUiThread(() -> Toast.makeText(this, "Location-এ 'Allow all the time' দিন", Toast.LENGTH_LONG).show());
+                requestPermissions(new String[]{"android.permission.ACCESS_BACKGROUND_LOCATION"}, 3);
+                return false;
+              }
+              Sched.prefs(this).edit().putString("db", db).putString("name", name).putString("w", windows).apply();
+              runOnUiThread(() -> { Sched.next(this); Sched.run(this); });
+              return true;
+            }
+            @JavascriptInterface public boolean watch(String db, String name) {
+                if (!schedule(db, name, "[]")) return false;
+                autoOff();
+                WatchService.prefs(this).edit().putString("db", db).putString("name", name).putString("id", "x" + name.replaceAll("[^0-9]", "")).apply();
+                runOnUiThread(() -> WatchService.resume(this));
+                return true;
+              }
+              @JavascriptInterface public String watchName() { return WatchService.prefs(this).getString("name", ""); }
+              @JavascriptInterface public void watchOff() {
+                startService(new Intent(this, WatchService.class).setAction("stop"));
+              }
+              @JavascriptInterface public int appVersion() {
+                try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode; } catch (Exception e) { return 0; }
+              }
+              @JavascriptInterface public String autoName() { return Sched.prefs(this).getString("name", ""); }
+            @JavascriptInterface public void autoOff() {
+              Sched.prefs(this).edit().clear().apply();
+              Sched.next(this);
+              stopService(new Intent(this, LiveService.class));
+            }
+            @JavascriptInterface public String current() { return LiveService.train; }
+          }
+          EOF
+          sed -i "s#__URL__#$URL#" $J/MainActivity.java
+          cat > $J/LiveService.java <<'EOF'
+          package app.trip.live;
+          import android.app.*;
+          import android.content.Intent;
+          import android.location.*;
+          import android.os.*;
+          import java.io.OutputStream;
+          import java.net.*;
+          import java.util.concurrent.*;
+          import org.json.JSONObject;
+
+          public class LiveService extends Service implements LocationListener {
+            static volatile String train = "";
+            String db, name; long lastGps;
+            LocationManager lm;
+            final ExecutorService io = Executors.newSingleThreadExecutor();
+            final java.util.concurrent.atomic.AtomicBoolean busy = new java.util.concurrent.atomic.AtomicBoolean();
+            final Handler h = new Handler(Looper.getMainLooper());
+
+            @Override public IBinder onBind(Intent i) { return null; }
+            @Override public int onStartCommand(Intent i, int flags, int id) {
+              if (i != null && "stop".equals(i.getAction())) Sched.skipCurrent(this);
+              if (i == null || "stop".equals(i.getAction())) { stopSelf(); return START_NOT_STICKY; }
+              String next = i.getStringExtra("train");
+              if (!train.isEmpty() && !train.equals(next)) send("DELETE", train, null);
+              db = i.getStringExtra("db"); name = i.getStringExtra("name"); train = next;
+              NotificationManager nm = getSystemService(NotificationManager.class);
+              nm.createNotificationChannel(new NotificationChannel("live", "Live location", NotificationManager.IMPORTANCE_LOW));
+              PendingIntent off = PendingIntent.getService(this, 0, new Intent(this, LiveService.class).setAction("stop"), PendingIntent.FLAG_IMMUTABLE);
+              try { startForeground(1, new Notification.Builder(this, "live")
+                .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                .setContentTitle("ট্রেন " + train + " · লোকেশন যাচ্ছে")
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(null, "ট্রিপ শেষ", off).build())
+                .build()); } catch (Exception e) { train = ""; stopSelf(); return START_NOT_STICKY; }
+              lm = getSystemService(LocationManager.class);
+              lm.removeUpdates(this);
+              try {
+                for (String p : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER})
+                  if (lm.getAllProviders().contains(p)) lm.requestLocationUpdates(p, 1000, 0, this);
+              } catch (SecurityException e) { stopSelf(); }
+              h.removeCallbacksAndMessages(null);
+              long end = i.getLongExtra("end", 0);
+              if (end == 0) h.postDelayed(this::stopSelf, 3 * 60 * 60 * 1000L);
+              else h.postDelayed(() -> { if (Sched.current(this) != null) Sched.run(this); else stopSelf(); }, Math.max(1000, end - System.currentTimeMillis()));
+              return START_NOT_STICKY;
+            }
+            @Override public void onLocationChanged(Location l) {
+              long now = SystemClock.elapsedRealtime();
+              if (LocationManager.GPS_PROVIDER.equals(l.getProvider())) lastGps = now;
+              else if (lastGps > 0 && now - lastGps < 30000) return;
+              try {
+                JSONObject o = new JSONObject().put("lat", l.getLatitude()).put("lng", l.getLongitude())
+                  .put("acc", Math.round(l.getAccuracy())).put("spd", l.hasSpeed() ? Math.round(l.getSpeed() * 3.6f) : -1).put("name", name)
+                  .put("t", new JSONObject().put(".sv", "timestamp"));
+                send("PUT", train, o.toString());
+              } catch (Exception e) {}
+            }
+            @Override public void onProviderEnabled(String p) {}
+            @Override public void onProviderDisabled(String p) {}
+            @Override public void onStatusChanged(String p, int s, Bundle b) {}
+
+            void send(String method, String tn, String body) {
+              String u = db + "/live/" + tn + ".json";
+              if (body != null && !busy.compareAndSet(false, true)) return;
+              io.execute(() -> {
+                try {
+                  HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
+                  c.setRequestMethod(method); c.setConnectTimeout(8000); c.setReadTimeout(8000);
+                  if (body != null) {
+                    c.setDoOutput(true);
+                    try (OutputStream s = c.getOutputStream()) { s.write(body.getBytes("UTF-8")); }
+                  }
+                  c.getResponseCode(); c.disconnect();
+                } catch (Exception e) {}
+                finally { if (body != null) busy.set(false); }
+              });
+            }
+            @Override public void onDestroy() {
+              h.removeCallbacksAndMessages(null);
+              if (lm != null) lm.removeUpdates(this);
+              if (!train.isEmpty()) send("DELETE", train, null);
+              train = "";
+              io.shutdown();
+            }
+          }
+          EOF
+          cat > $J/Sched.java <<'EOF'
+          package app.trip.live;
+          import android.app.*;
+          import android.content.*;
+          import org.json.JSONArray;
+
+          public class Sched extends BroadcastReceiver {
+            static SharedPreferences prefs(Context c) { return c.getSharedPreferences("auto", 0); }
+            static JSONArray windows(Context c) {
+              try { return new JSONArray(prefs(c).getString("w", "[]")); } catch (Exception e) { return new JSONArray(); }
+            }
+            static JSONArray current(Context c) {
+              long now = System.currentTimeMillis(), skip = prefs(c).getLong("skip", 0);
+              JSONArray all = windows(c), best = null;
+              for (int i = 0; i < all.length(); i++) {
+                JSONArray w = all.optJSONArray(i);
+                if (w.optLong(0) <= now && now < w.optLong(1) && w.optLong(0) >= skip
+                    && (best == null || w.optLong(0) > best.optLong(0))) best = w;
+              }
+              return best;
+            }
+            static void skipCurrent(Context c) {
+              JSONArray w = current(c);
+              if (w != null) prefs(c).edit().putLong("skip", w.optLong(1)).apply();
+            }
+            static void next(Context c) {
+              AlarmManager am = c.getSystemService(AlarmManager.class);
+              PendingIntent p = PendingIntent.getBroadcast(c, 1, new Intent(c, Sched.class), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              am.cancel(p);
+              long now = System.currentTimeMillis(), at = Long.MAX_VALUE;
+              JSONArray all = windows(c);
+              for (int i = 0; i < all.length(); i++) {
+                long s = all.optJSONArray(i).optLong(0);
+                if (s > now && s < at) at = s;
+              }
+              if (at == Long.MAX_VALUE) return;
+              try { am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p); }
+              catch (SecurityException e) { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p); }
+            }
+            static void run(Context c) {
+              JSONArray w = current(c);
+              if (w == null) return;
+              try {
+                c.startForegroundService(new Intent(c, LiveService.class).putExtra("db", prefs(c).getString("db", ""))
+                  .putExtra("name", prefs(c).getString("name", "")).putExtra("train", w.optString(2)).putExtra("end", w.optLong(1)));
+              } catch (Exception e) {}
+            }
+            @Override public void onReceive(Context c, Intent i) { next(c); run(c); if (i.getAction() != null) WatchService.resume(c); }
+          }
+          EOF
+          cat > $J/WatchService.java <<'EOF'
+          package app.trip.live;
+          import android.app.*;
+          import android.content.*;
+          import android.location.*;
+          import android.os.*;
+          import java.io.OutputStream;
+          import java.net.*;
+          import java.util.concurrent.*;
+          import java.util.concurrent.atomic.AtomicBoolean;
+          import org.json.JSONObject;
+
+          // বাটন ছাড়া: লাইনের ওপর ট্রেনের গতিতে চললে তবেই অবস্থান পাঠায়
+          public class WatchService extends Service implements LocationListener {
+            static final double[][] ST = {{23.8689,90.3675},{23.8597,90.3652},{23.8458,90.3632},{23.8282,90.3639},{23.8191,90.3653},{23.8084,90.3682},{23.7998,90.3718},{23.7906,90.3756},{23.7784,90.3800},{23.7665,90.3831},{23.7580,90.3897},{23.7513,90.3927},{23.7397,90.3959},{23.7318,90.3966},{23.7300,90.4077},{23.7280,90.4191}};
+            boolean riding; int rate = -1, fast; long offSince, slowSince;
+            LocationManager lm;
+            final ExecutorService io = Executors.newSingleThreadExecutor();
+            final AtomicBoolean busy = new AtomicBoolean();
+            final Handler h = new Handler(Looper.getMainLooper());
+
+            static SharedPreferences prefs(Context c) { return c.getSharedPreferences("watch", 0); }
+            static void resume(Context c) {
+              if (prefs(c).getString("name", "").isEmpty()) return;
+              try { c.startForegroundService(new Intent(c, WatchService.class)); } catch (Exception e) {}
+            }
+            @Override public IBinder onBind(Intent i) { return null; }
+            @Override public int onStartCommand(Intent i, int flags, int id) {
+              if (i != null && "stop".equals(i.getAction())) { prefs(this).edit().clear().apply(); stopSelf(); return START_NOT_STICKY; }
+              try { startForeground(2, note("ট্রেনে ওঠার অপেক্ষায়")); } catch (Exception e) { stopSelf(); return START_NOT_STICKY; }
+              if (prefs(this).getString("name", "").isEmpty()) { stopSelf(); return START_NOT_STICKY; }
+              lm = getSystemService(LocationManager.class);
+              h.removeCallbacksAndMessages(null);
+              rate = -1;
+              tick();
+              return START_STICKY;
+            }
+            Notification note(String text) {
+              getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("watch", "Auto location", NotificationManager.IMPORTANCE_LOW));
+              PendingIntent off = PendingIntent.getService(this, 2, new Intent(this, WatchService.class).setAction("stop"), PendingIntent.FLAG_IMMUTABLE);
+              return new Notification.Builder(this, "watch").setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                .setContentTitle(text).setOngoing(true).addAction(new Notification.Action.Builder(null, "অটো বন্ধ", off).build()).build();
+            }
+            // সকাল ৫:৩০ থেকে রাত ১২টার মধ্যে GPS, বাকি সময় বন্ধ
+            void tick() {
+              java.util.Calendar c = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Dhaka"));
+              int min = c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE);
+              if (min < 330) { end(); lm.removeUpdates(this); rate = -1; }
+              else if (rate < 0) listen(10000);
+              h.postDelayed(this::tick, 10 * 60000L);
+            }
+            void listen(int ms) {
+              rate = ms;
+              lm.removeUpdates(this);
+              try { lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, ms, 0, this); }
+              catch (Exception e) { stopSelf(); }
+            }
+            static double toLine(double lat, double lng) {
+              double best = 1e9, px = lng * 101900, py = lat * 110800;
+              for (int i = 0; i < ST.length - 1; i++) {
+                double ax = ST[i][1] * 101900, ay = ST[i][0] * 110800, dx = ST[i+1][1] * 101900 - ax, dy = ST[i+1][0] * 110800 - ay;
+                double f = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)));
+                best = Math.min(best, Math.hypot(px - ax - f * dx, py - ay - f * dy));
+              }
+              return best;
+            }
+            @Override public void onLocationChanged(Location l) {
+              long now = SystemClock.elapsedRealtime();
+              double d = toLine(l.getLatitude(), l.getLongitude());
+              float kmh = l.hasSpeed() ? l.getSpeed() * 3.6f : 0;
+              if (!riding) {
+                fast = (d < 150 && kmh >= 25 && l.getAccuracy() < 100) ? fast + 1 : 0;
+                if (fast < 3) return;
+                riding = true; offSince = slowSince = 0;
+                getSystemService(NotificationManager.class).notify(2, note("ট্রেনে আছেন · লোকেশন যাচ্ছে"));
+                listen(1000);
+              }
+              offSince = d > 300 ? (offSince == 0 ? now : offSince) : 0;
+              slowSince = kmh < 5 ? (slowSince == 0 ? now : slowSince) : 0;
+              if ((offSince > 0 && now - offSince > 30000) || (slowSince > 0 && now - slowSince > 300000)) {
+                end(); listen(10000); return;
+              }
+              if (offSince > 0) return;
+              try {
+                JSONObject o = new JSONObject().put("lat", l.getLatitude()).put("lng", l.getLongitude())
+                  .put("acc", Math.round(l.getAccuracy())).put("spd", Math.round(kmh)).put("name", prefs(this).getString("name", ""))
+                  .put("t", new JSONObject().put(".sv", "timestamp"));
+                send("PUT", o.toString());
+              } catch (Exception e) {}
+            }
+            void end() {
+              if (!riding) return;
+              riding = false; fast = 0;
+              send("DELETE", null);
+              getSystemService(NotificationManager.class).notify(2, note("ট্রেনে ওঠার অপেক্ষায়"));
+            }
+            void send(String method, String body) {
+              String u = prefs(this).getString("db", "") + "/live/" + prefs(this).getString("id", "x0") + ".json";
+              if (u.startsWith("/")) return;
+              if (body != null && !busy.compareAndSet(false, true)) return;
+              io.execute(() -> {
+                try {
+                  HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
+                  c.setRequestMethod(method); c.setConnectTimeout(8000); c.setReadTimeout(8000);
+                  if (body != null) {
+                    c.setDoOutput(true);
+                    try (OutputStream s = c.getOutputStream()) { s.write(body.getBytes("UTF-8")); }
+                  }
+                  c.getResponseCode(); c.disconnect();
+                } catch (Exception e) {}
+                finally { if (body != null) busy.set(false); }
+              });
+            }
+            @Override public void onProviderEnabled(String p) {}
+            @Override public void onProviderDisabled(String p) {}
+            @Override public void onStatusChanged(String p, int s, Bundle b) {}
+            @Override public void onDestroy() {
+              h.removeCallbacksAndMessages(null);
+              if (lm != null) lm.removeUpdates(this);
+              if (riding) {   // prefs মুছে গেলেও আগের ঠিকানা থাকে না, তাই পুরোনো তথ্য ২ মিনিটে নিজে বাদ পড়ে
+                send("DELETE", null);
+              }
+              io.shutdown();
+            }
+          }
+          EOF
+          mkdir -p $P/res/drawable
+          base64 -d > $P/res/drawable/icon.png <<'EOF'
+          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
+          8h0eBIsAAAAASUVORK5CYII=
+          EOF
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          test -n "$KEYSTORE_B64" || { echo "KEYSTORE_B64 secret missing"; exit 1; }
+          echo "$KEYSTORE_B64" | base64 -d > android/app/key.p12
+      - name: Build
+        env:
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+        run: gradle -p android assembleDebug
+      - name: Rename APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk "Train-live.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trip-live-apk
+          path: Train-live.apk
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          F="Train-live.apk"
+          V=v$((GITHUB_RUN_NUMBER + 10))
+          gh release create "$V" "$F" --repo "$GITHUB_REPOSITORY" --title "TripTrack $V" --notes "TripTrack app" || gh release upload "$V" "$F" --repo "$GITHUB_REPOSITORY" --clobber
